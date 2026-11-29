@@ -1,4 +1,5 @@
-"""Send a Telegram message for each new or reopened software or data internship on SimplifyJobs."""
+"""Send a Telegram message for each new or reopened software or data internship or new grad role
+on SimplifyJobs."""
 
 import html
 import json
@@ -14,6 +15,10 @@ LISTINGS_URL = (
     "https://raw.githubusercontent.com/SimplifyJobs/Summer2027-Internships/"
     "dev/.github/scripts/listings.json"
 )
+NEW_GRAD_LISTINGS_URL = (
+    "https://raw.githubusercontent.com/SimplifyJobs/New-Grad-Positions/"
+    "dev/.github/scripts/listings.json"
+)
 CATEGORIES = (
     "Software",
     "Software Engineering",
@@ -24,6 +29,7 @@ SUMMER_TERM = "Summer 2027"
 OFF_SEASONS = ("Fall", "Winter", "Spring")
 TIMEZONE = ZoneInfo("America/Chicago")
 README_URL = "https://github.com/SimplifyJobs/Summer2027-Internships"
+NEW_GRAD_README_URL = "https://github.com/SimplifyJobs/New-Grad-Positions"
 SUMMARY_MAX_LINES = 40
 # Telegram rejects messages whose visible text (links not counted) is over 4096 characters;
 # leave room for the closing line.
@@ -41,12 +47,30 @@ YEARLY_AMOUNT_FLOOR = 1000
 # currency counts as not listed.
 USD_RATES = {"USD": 1.0, "CAD": 0.72, "GBP": 1.33, "EUR": 1.15}
 HERE = os.path.dirname(os.path.abspath(__file__))
-SEEN_PATH = os.path.join(HERE, "seen.json")
-CLOSED_PATH = os.path.join(HERE, "closed.json")
+# Each list keeps its own seen and closed files, so adding a list seeds it without notifying.
+# New grad listings have no terms, so only internships are checked against them.
+FEEDS = (
+    {
+        "name": "internships",
+        "listings_url": LISTINGS_URL,
+        "readme_url": README_URL,
+        "seen_path": os.path.join(HERE, "seen.json"),
+        "closed_path": os.path.join(HERE, "closed.json"),
+        "check_terms": True,
+    },
+    {
+        "name": "new grad",
+        "listings_url": NEW_GRAD_LISTINGS_URL,
+        "readme_url": NEW_GRAD_README_URL,
+        "seen_path": os.path.join(HERE, "seen-new-grad.json"),
+        "closed_path": os.path.join(HERE, "closed-new-grad.json"),
+        "check_terms": False,
+    },
+)
 
 
-def fetch_listings():
-    req = urllib.request.Request(LISTINGS_URL, headers={"User-Agent": "simplify-swe-watcher"})
+def fetch_listings(url=LISTINGS_URL):
+    req = urllib.request.Request(url, headers={"User-Agent": "simplify-swe-watcher"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.load(resp)
 
@@ -113,18 +137,22 @@ def is_graduate_only(listing):
     )
 
 
-def in_scope(listing):
+def in_scope(listing, check_terms=True):
     """Category and term match, whether or not the listing is currently open."""
     return (
         listing.get("category") in CATEGORIES
         and listing.get("is_visible") is True
         and not is_graduate_only(listing)
-        and (SUMMER_TERM in (listing.get("terms") or []) or bool(off_season_terms(listing)))
+        and (
+            not check_terms
+            or SUMMER_TERM in (listing.get("terms") or [])
+            or bool(off_season_terms(listing))
+        )
     )
 
 
-def matches(listing):
-    return in_scope(listing) and listing.get("active") is True
+def matches(listing, check_terms=True):
+    return in_scope(listing, check_terms) and listing.get("active") is True
 
 
 def posted_at(listing):
@@ -177,7 +205,7 @@ def notify(token, chat_id, listing, pay):
     )
 
 
-def reopened_summary(listings, pays):
+def reopened_summary(listings, pays, readme_url=README_URL):
     """One message for a batch of reopened listings, newest first, trimmed to fit Telegram."""
     listings = sorted(listings, key=lambda l: l.get("date_posted") or 0, reverse=True)
     header = f"Reopened: {len(listings)} listing{'s' if len(listings) != 1 else ''}"
@@ -196,7 +224,7 @@ def reopened_summary(listings, pays):
         length += len(company + details) + 1
         shown += 1
     if shown < len(listings):
-        lines.append(f'...and {len(listings) - shown} more on <a href="{README_URL}">Simplify\'s list</a>')
+        lines.append(f'...and {len(listings) - shown} more on <a href="{readme_url}">Simplify\'s list</a>')
     return "\n".join(lines)
 
 
@@ -213,26 +241,32 @@ def save_ids(path, ids):
         f.write("\n")
 
 
-def main():
-    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
-    if not token or not chat_id:
-        sys.exit("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set")
+def check_feed(token, chat_id, feed, skip_ids):
+    """Notify for one list's new and reopened listings. Returns (failures, ids it tracks).
 
-    scoped = [l for l in fetch_listings() if in_scope(l)]
+    Listings whose ID is in skip_ids are already tracked by an earlier list, so they are left
+    out here and never sent twice.
+    """
+    scoped = [
+        l
+        for l in fetch_listings(feed["listings_url"])
+        if in_scope(l, feed["check_terms"]) and str(l["id"]) not in skip_ids
+    ]
     current = [l for l in scoped if l.get("active") is True]
     current_ids = {str(l["id"]) for l in current}
     closed_now = {str(l["id"]) for l in scoped if l.get("active") is not True}
-    seen = load_ids(SEEN_PATH)
-    closed = load_ids(CLOSED_PATH)
+    seen = load_ids(feed["seen_path"])
+    closed = load_ids(feed["closed_path"])
+    label = feed["name"]
 
     if seen is None or closed is None:
-        # First run, or the first run after closed.json was introduced: record the current
-        # state without sending anything, so existing listings do not flood the chat.
-        save_ids(SEEN_PATH, (seen or set()) | current_ids)
-        save_ids(CLOSED_PATH, closed_now)
-        print(f"Seeded {len(current_ids)} open and {len(closed_now)} closed listings, no notifications sent")
-        return
+        # First run for this list: record the current state without sending anything, so
+        # existing listings do not flood the chat.
+        save_ids(feed["seen_path"], (seen or set()) | current_ids)
+        save_ids(feed["closed_path"], closed_now)
+        print(f"{label}: seeded {len(current_ids)} open and {len(closed_now)} closed listings, "
+              "no notifications sent")
+        return 0, (seen or set()) | current_ids | closed_now
 
     reopened = [l for l in current if str(l["id"]) in closed]
     new = [l for l in current if str(l["id"]) not in seen and str(l["id"]) not in closed]
@@ -246,35 +280,57 @@ def main():
         time.sleep(0.5)
     low_pay = [l for l in new + reopened if not pay_ok(pays[str(l["id"])])]
     for listing in low_pay:
-        print(f"Skipped for pay ({pay_text(pays[str(listing['id'])])}): "
+        print(f"{label}: skipped for pay ({pay_text(pays[str(listing['id'])])}): "
               f"{listing.get('company_name')} | {listing.get('title')}")
     new = [l for l in new if pay_ok(pays[str(l["id"])])]
     reopened = [l for l in reopened if pay_ok(pays[str(l["id"])])]
-    print(f"{len(current_ids)} open listings, {len(new)} new, {len(reopened)} reopened, "
+    print(f"{label}: {len(current_ids)} open listings, {len(new)} new, {len(reopened)} reopened, "
           f"{len(low_pay)} below the pay bar")
 
     failures = 0
     for listing in new:
         try:
             notify(token, chat_id, listing, pays[str(listing["id"])])
-            print(f"Notified: {listing.get('company_name')} | {listing.get('title')}")
+            print(f"{label}: notified: {listing.get('company_name')} | {listing.get('title')}")
         except Exception as e:
             failures += 1
-            print(f"Failed to notify for {listing.get('id')}: {e}", file=sys.stderr)
+            print(f"{label}: failed to notify for {listing.get('id')}: {e}", file=sys.stderr)
         # Telegram asks bots to stay under about one message per second in a single chat.
         time.sleep(1)
 
     if reopened:
         try:
-            send_message(token, chat_id, reopened_summary(reopened, pays))
+            send_message(token, chat_id, reopened_summary(reopened, pays, feed["readme_url"]))
             for listing in reopened:
-                print(f"Notified (reopened): {listing.get('company_name')} | {listing.get('title')}")
+                print(f"{label}: notified (reopened): {listing.get('company_name')} | "
+                      f"{listing.get('title')}")
         except Exception as e:
             failures += 1
-            print(f"Failed to send the reopened summary: {e}", file=sys.stderr)
+            print(f"{label}: failed to send the reopened summary: {e}", file=sys.stderr)
 
-    save_ids(SEEN_PATH, seen | current_ids)
-    save_ids(CLOSED_PATH, closed_now)
+    save_ids(feed["seen_path"], seen | current_ids)
+    save_ids(feed["closed_path"], closed_now)
+    return failures, seen | current_ids | closed_now
+
+
+def main():
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+    if not token or not chat_id:
+        sys.exit("TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID must be set")
+
+    failures = 0
+    tracked = set()
+    for feed in FEEDS:
+        try:
+            feed_failures, ids = check_feed(token, chat_id, feed, tracked)
+        except Exception as e:
+            # One list failing to load should not stop the others from being checked.
+            print(f"{feed['name']}: check failed: {e}", file=sys.stderr)
+            feed_failures = 1
+            ids = (load_ids(feed["seen_path"]) or set()) | (load_ids(feed["closed_path"]) or set())
+        failures += feed_failures
+        tracked |= ids
     if failures:
         print(f"{failures} notifications failed", file=sys.stderr)
 
