@@ -1,6 +1,6 @@
 name: test
 
-# Sends one Telegram message in the normal format for the newest open listing that has pay
+# Sends a Telegram summary in the normal format holding the newest open internship that has pay
 # listed and clears the pay bar. It does not change seen.json or closed.json.
 on:
   workflow_dispatch:
@@ -35,7 +35,9 @@ jobs:
           for listing in listings[:30]:
               pay = w.fetch_pay(listing)
               if pay is not None and w.pay_ok(pay):
-                  w.notify(token, chat_id, listing, pay)
+                  noun = w.FEEDS[0]["noun"]
+                  text = w.summary([("New", noun, [listing], w.README_URL)], {str(listing["id"]): pay})
+                  w.send_message(token, chat_id, text)
                   print(f"Sent: {listing.get('company_name')} | {listing.get('title')} | {w.pay_text(pay)}")
                   break
               time.sleep(0.5)
