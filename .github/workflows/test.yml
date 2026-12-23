@@ -35,8 +35,8 @@ jobs:
           for listing in listings[:30]:
               pay = w.fetch_pay(listing)
               if pay is not None and w.pay_ok(pay):
-                  noun = w.FEEDS[0]["noun"]
-                  text = w.summary([("New", noun, [listing], w.README_URL)], {str(listing["id"]): pay})
+                  sections = [("Full-Time", [], w.NEW_GRAD_README_URL), ("Internships", [listing], w.README_URL), ("Reopened", [], None)]
+                  text = w.summary(sections, {str(listing["id"]): pay})
                   w.send_message(token, chat_id, text)
                   print(f"Sent: {listing.get('company_name')} | {listing.get('title')} | {w.pay_text(pay)}")
                   break

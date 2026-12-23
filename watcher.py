@@ -52,7 +52,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 FEEDS = (
     {
         "name": "internships",
-        "noun": ("internship", "internships"),
+        "label": "Internships",
+        "tag": "Internship",
         "listings_url": LISTINGS_URL,
         "readme_url": README_URL,
         "seen_path": os.path.join(HERE, "seen.json"),
@@ -61,7 +62,8 @@ FEEDS = (
     },
     {
         "name": "new grad",
-        "noun": ("new grad role", "new grad roles"),
+        "label": "Full-Time",
+        "tag": "Full-Time",
         "listings_url": NEW_GRAD_LISTINGS_URL,
         "readme_url": NEW_GRAD_README_URL,
         "seen_path": os.path.join(HERE, "seen-new-grad.json"),
@@ -193,38 +195,50 @@ def send_message(token, chat_id, text):
         resp.read()
 
 
-def summary_line(listing, pay):
-    """Company linked to the posting, then the time posted, pay and date."""
+def summary_line(listing, pay, tag=None):
+    """Company linked to the posting, then the time posted, pay and date, then the tag in
+    parentheses when one is given."""
     company = listing.get("company_name") or "Unknown company"
     clock, date = posted_at(listing)
     details = f" @ {clock}, " if clock else ", "
     details += f"{pay_text(pay)}, {date}"
+    if tag:
+        details += f" ({tag})"
     url = html.escape(listing.get("url") or "", quote=True)
     return f'<a href="{url}">{html.escape(company)}</a>{html.escape(details)}', len(company + details)
 
 
-def summary(sections, pays):
-    """One message for every section of (kind, (singular, plural), listings, README URL), trimmed to fit
-    Telegram. Each section lists its listings newest first. Empty sections are left out, and
-    None is returned when every section is empty."""
-    sections = [s for s in sections if s[2]]
-    if not sections:
+def summary(sections, pays, tags=None):
+    """One message for sections of (label, listings, README URL or None), trimmed to fit
+    Telegram. It opens with one count line per section, like "Full-Time: 1" then
+    "Internships: 2" on the next line, every section shown even at 0. Then each section that
+    has listings follows, after a blank line, as its name on one line and its listing lines
+    below, newest first.
+    None is returned when every section is empty, so a check that finds nothing sends nothing.
+    tags maps a listing ID to text shown after its line, used to mark which list a reopened
+    listing came from."""
+    if not any(listings for _, listings, _ in sections):
         return None
-    lines = []
-    length = 0
+    tags = tags or {}
+    counts = [f"{label}: {len(listings)}" for label, listings, _ in sections]
+    lines = [f"<b>{html.escape(c)}</b>" for c in counts] + [""]
+    length = sum(len(c) + 1 for c in counts) + 1
     shown_total = 0
-    for kind, noun, listings, readme_url in sections:
+    for label, listings, readme_url in sections:
+        if not listings:
+            continue
         listings = sorted(listings, key=lambda l: l.get("date_posted") or 0, reverse=True)
-        header = f"{kind}: {len(listings)} {noun[len(listings) != 1]}"
-        if lines:
+        if lines[-1]:
             lines.append("")
-        lines.append(f"<b>{html.escape(header)}</b>")
-        length += len(header) + 2
+        lines.append(f"<b>{html.escape(label)}</b>")
+        length += len(label) + 2
         shown = 0
         for listing in listings:
             if shown_total >= SUMMARY_MAX_LINES:
                 break
-            line, visible = summary_line(listing, pays[str(listing["id"])])
+            line, visible = summary_line(
+                listing, pays[str(listing["id"])], tags.get(str(listing["id"]))
+            )
             if length + visible + 1 > SUMMARY_MAX_CHARS:
                 break
             lines.append(line)
@@ -232,8 +246,12 @@ def summary(sections, pays):
             shown += 1
             shown_total += 1
         if shown < len(listings):
-            more = f"...and {len(listings) - shown} more on Simplify's list"
-            lines.append(f'...and {len(listings) - shown} more on <a href="{readme_url}">Simplify\'s list</a>')
+            more = f"...and {len(listings) - shown} more {label.lower()}"
+            if readme_url:
+                lines.append(f'{html.escape(more)} on <a href="{readme_url}">Simplify\'s list</a>')
+                more += " on Simplify's list"
+            else:
+                lines.append(html.escape(more))
             length += len(more) + 1
     return "\n".join(lines)
 
@@ -326,9 +344,19 @@ def main():
     pays = {}
     for _, _, _, feed_pays, _ in results:
         pays.update(feed_pays)
-    sections = [("New", f["noun"], new, f["readme_url"]) for f, new, _, _, _ in results]
-    sections += [("Reopened", f["noun"], reo, f["readme_url"]) for f, _, reo, _, _ in results]
-    text = summary(sections, pays)
+    # Full-Time first, then Internships, then every list's reopened listings together. A list
+    # whose check failed still shows its section, with a count of 0.
+    by_name = {f["name"]: (new, reo) for f, new, reo, _, _ in results}
+    # Reopened lines say which list they came from, as "(Full-Time)" or "(Internship)".
+    tags = {
+        str(l["id"]): f["tag"] for f, _, reo, _, _ in results for l in reo
+    }
+    sections = [
+        (f["label"], by_name.get(f["name"], ([], []))[0], f["readme_url"])
+        for f in sorted(FEEDS, key=lambda f: f["label"] != "Full-Time")
+    ]
+    sections.append(("Reopened", [l for _, reo in by_name.values() for l in reo], None))
+    text = summary(sections, pays, tags)
     if text is not None:
         try:
             send_message(token, chat_id, text)
